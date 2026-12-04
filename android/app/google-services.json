@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "486029563583",
+    "project_id": "eventnest-cse464",
+    "storage_bucket": "eventnest-cse464.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:486029563583:android:07b727c4fdb959a4d7d80a",
+        "android_client_info": {
+          "package_name": "com.iub.cse464.eventnest"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDn-cHkNjpqXPHu0h7-LhkjaudeNlW28Y4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

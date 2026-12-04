@@ -1,0 +1,200 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function maxWaitlist(cap) {
+      return cap < 50 ? cap : 50;
+    }
+
+    function validCheckIn(uid) {
+      let eventId = request.resource.data.lastCheckInEventId;
+      let eventPath = /databases/$(database)/documents/events/$(eventId);
+      let attendeePath = /databases/$(database)/documents/events/$(eventId)/attendees/$(uid);
+      return eventId is string
+        && get(eventPath).data.organizerId == request.auth.uid
+        && existsAfter(attendeePath)
+        && get(attendeePath).data.state == 'going'
+        && getAfter(attendeePath).data.checkedIn != get(attendeePath).data.checkedIn
+        && request.resource.data.attendedCount >= 0
+        && request.resource.data.attendedCount == resource.data.attendedCount
+          + (getAfter(attendeePath).data.checkedIn ? 1 : -1);
+    }
+
+    function validCounterUpdate(eventId, uid) {
+      let attendeePath = /databases/$(database)/documents/events/$(eventId)/attendees/$(uid);
+      let beforeGoing = resource.data.goingCount;
+      let beforeWaiting = resource.data.waitingCount;
+      let afterGoing = request.resource.data.goingCount;
+      let afterWaiting = request.resource.data.waitingCount;
+      return (
+        !exists(attendeePath) && existsAfter(attendeePath)
+        && ((getAfter(attendeePath).data.state == 'going'
+              && afterGoing == beforeGoing + 1
+              && afterWaiting == beforeWaiting)
+            || (getAfter(attendeePath).data.state == 'waiting'
+              && afterGoing == beforeGoing
+              && afterWaiting == beforeWaiting + 1))
+      ) || (
+        exists(attendeePath) && !existsAfter(attendeePath)
+        && ((get(attendeePath).data.state == 'waiting'
+              && afterGoing == beforeGoing
+              && afterWaiting == beforeWaiting - 1)
+            || (get(attendeePath).data.state == 'going'
+              && ((afterGoing == beforeGoing - 1 && afterWaiting == beforeWaiting)
+                || (afterGoing == beforeGoing && afterWaiting == beforeWaiting - 1))))
+      );
+    }
+
+    function isLeavingThisEvent(eventId) {
+      let ownPath = /databases/$(database)/documents/events/$(eventId)/attendees/$(request.auth.uid);
+      return signedIn() && exists(ownPath) && !existsAfter(ownPath);
+    }
+
+    match /users/{uid} {
+      allow read: if owns(uid);
+      allow create: if owns(uid)
+        && request.resource.data.keys().hasOnly(['name', 'email', 'createdAt', 'attendedCount'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.name.size() <= 60
+        && request.resource.data.attendedCount == 0
+        && request.resource.data.email == request.auth.token.email;
+      allow update: if (owns(uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() >= 2
+          && request.resource.data.name.size() <= 60)
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attendedCount', 'lastCheckInEventId'])
+          && validCheckIn(uid));
+      allow delete: if false;
+
+      match /myEvents/{eventId} {
+        allow read: if owns(uid);
+        allow create, update: if (owns(uid)
+            && request.resource.data.state == 'organizing'
+            && getAfter(/databases/$(database)/documents/events/$(eventId)).data.organizerId == uid)
+          || (owns(uid)
+            && request.resource.data.state in ['going', 'waiting']
+            && existsAfter(/databases/$(database)/documents/events/$(eventId)/attendees/$(uid))
+            && getAfter(/databases/$(database)/documents/events/$(eventId)/attendees/$(uid)).data.state == request.resource.data.state)
+          || (signedIn()
+            && get(/databases/$(database)/documents/events/$(eventId)).data.organizerId == request.auth.uid)
+          || (signedIn()
+            && existsAfter(/databases/$(database)/documents/events/$(eventId)/attendees/$(uid))
+            && isLeavingThisEvent(eventId));
+        allow delete: if owns(uid);
+      }
+    }
+
+    match /events/{eventId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.organizerId == request.auth.uid
+        && request.resource.data.status == 'active'
+        && request.resource.data.goingCount == 0
+        && request.resource.data.waitingCount == 0
+        && request.resource.data.capacity is int
+        && request.resource.data.capacity >= 1
+        && request.resource.data.capacity <= 200
+        && request.resource.data.endAt > request.resource.data.startAt;
+      allow update: if signedIn() && (
+        (resource.data.organizerId == request.auth.uid
+          && request.resource.data.organizerId == resource.data.organizerId
+          && request.resource.data.capacity is int
+          && request.resource.data.capacity >= 1
+          && request.resource.data.capacity <= 200
+          && request.resource.data.goingCount <= request.resource.data.capacity
+          && request.resource.data.waitingCount >= 0
+          && ((request.resource.data.goingCount == resource.data.goingCount
+                && request.resource.data.waitingCount == resource.data.waitingCount)
+            || (request.resource.data.goingCount > resource.data.goingCount
+                && request.resource.data.waitingCount == resource.data.waitingCount
+                  - (request.resource.data.goingCount - resource.data.goingCount)))
+          && request.resource.data.status in ['active', 'cancelled'])
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['goingCount', 'waitingCount'])
+          && request.resource.data.goingCount >= 0
+          && request.resource.data.waitingCount >= 0
+          && request.resource.data.goingCount <= resource.data.capacity
+          && request.resource.data.waitingCount <= maxWaitlist(resource.data.capacity)
+          && validCounterUpdate(eventId, request.auth.uid))
+      );
+      allow delete: if false;
+
+      match /attendees/{uid} {
+        allow read: if signedIn();
+        allow create: if owns(uid)
+          && request.resource.data.state in ['going', 'waiting']
+          && request.resource.data.checkedIn == false
+          && get(/databases/$(database)/documents/events/$(eventId)).data.status == 'active'
+          && get(/databases/$(database)/documents/events/$(eventId)).data.endAt > request.time
+          && ((request.resource.data.state == 'going'
+                && get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                  < get(/databases/$(database)/documents/events/$(eventId)).data.capacity
+                && getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.goingCount + 1
+                && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount)
+            || (request.resource.data.state == 'waiting'
+                && get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                  >= get(/databases/$(database)/documents/events/$(eventId)).data.capacity
+                && get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                  < maxWaitlist(get(/databases/$(database)/documents/events/$(eventId)).data.capacity)
+                && request.resource.data.waitPosition
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount + 1
+                && getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount + 1));
+        allow update: if (signedIn()
+            && get(/databases/$(database)/documents/events/$(eventId)).data.organizerId == request.auth.uid
+            && resource.data.state == 'going'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['checkedIn', 'checkedInAt']))
+          || (signedIn()
+            && get(/databases/$(database)/documents/events/$(eventId)).data.organizerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state', 'waitPosition'])
+            && ((resource.data.state == 'waiting'
+                  && request.resource.data.state == 'going'
+                  && getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                    > get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                  && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                    < get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount)
+              || (resource.data.state == 'waiting' && request.resource.data.state == 'waiting')))
+          || (isLeavingThisEvent(eventId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['waitPosition'])
+            && request.resource.data.state == resource.data.state
+            && request.resource.data.waitPosition == resource.data.waitPosition - 1)
+          || (isLeavingThisEvent(eventId)
+            && resource.data.state == 'waiting'
+            && request.resource.data.state == 'going'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state', 'waitPosition'])
+            && getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+              == get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+            && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+              == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount - 1);
+        allow delete: if owns(uid)
+          && ((resource.data.state == 'waiting'
+                && getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                  == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount - 1)
+            || (resource.data.state == 'going'
+                && ((getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                      == get(/databases/$(database)/documents/events/$(eventId)).data.goingCount - 1
+                    && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                      == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount)
+                  || (getAfter(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                        == get(/databases/$(database)/documents/events/$(eventId)).data.goingCount
+                      && getAfter(/databases/$(database)/documents/events/$(eventId)).data.waitingCount
+                        == get(/databases/$(database)/documents/events/$(eventId)).data.waitingCount - 1))));
+      }
+    }
+  }
+}
